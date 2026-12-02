@@ -1,10 +1,10 @@
 // Tidemark service worker: makes the app open offline and shows reminder notifications.
 // Bump VERSION whenever you change files in this folder, so devices pick up the new copy.
-const VERSION = 'v8';
+const VERSION = 'v11';
 const CACHE = `tidemark-${VERSION}`;
 const SHELL = [
   './', './index.html', './styles.css', './config.js', './manifest.webmanifest',
-  './js/app.js', './js/store.js', './js/sync.js', './js/db.js', './vendor/supabase.js',
+  './js/app.js', './js/store.js', './js/sync.js', './js/db.js', './js/repeat.js', './js/theme.js', './vendor/supabase.js',
   './fonts/bricolage.woff2', './fonts/instrument.woff2',
   './icons/icon-192.png', './icons/icon-512.png', './icons/badge-96.png', './icons/favicon.png',
 ];
@@ -82,7 +82,7 @@ function dueText(data) {
   const due = new Date(data.due_at);
   const now = new Date();
   const days = Math.round((new Date(due).setHours(0, 0, 0, 0) - new Date(now).setHours(0, 0, 0, 0)) / 864e5);
-  const time = data.all_day ? '' : ' at ' + new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(due);
+  const time = data.all_day ? '' : ' at ' + new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(due);
   if (!data.all_day && due < now) return 'Was due' + (days === 0 ? ' today' : ' on ' + shortDate(due)) + time;
   if (days < 0) return 'Was due on ' + shortDate(due);
   if (days === 0) return 'Due today' + time;

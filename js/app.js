@@ -1,6 +1,8 @@
 // Tidemark user interface. Reads and writes through store.js; sync.js keeps devices in step.
 import * as store from './store.js';
 import * as sync from './sync.js';
+import * as repeat from './repeat.js';
+import * as theme from './theme.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -8,14 +10,23 @@ const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = se
 
 const el = {
   auth: $('#auth'), app: $('#app'), nav: $('#nav'), bar: $('#bar'), list: $('#list'),
-  pane: $('#pane'), settings: $('#settings'), toast: $('#toast'), scrim: $('#scrim'),
+  pane: $('#pane'), settings: $('#settings'), toast: $('#toast'), scrim: $('#scrim'), ask: $('#ask'),
 };
 
 const PREFS_KEY = 'tidemark.prefs';
-const prefs = { view: 'active', sort: 'deadline', theme: 'system', category: null };
+const prefs = { view: 'active', sort: 'deadline', theme: 'system', category: null, colors: {}, ownSchemes: [] };
 try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch { /* defaults */ }
+// Colour scheme per mode, kept on this device only: { preset, custom: { bg: '#…', … } }
+prefs.ownSchemes = theme.cleanOwn(prefs.ownSchemes);
+const schemeExists = (id) => Boolean(theme.PRESETS[id] || prefs.ownSchemes.some((s) => s.id === id));
+for (const mode of ['light', 'dark']) {
+  const c = prefs.colors?.[mode];
+  prefs.colors = { ...prefs.colors, [mode]: { preset: schemeExists(c?.preset) ? c.preset : 'tidemark', custom: c?.custom || {} } };
+}
+const schemeOf = (mode) => theme.scheme(prefs.colors[mode], mode, prefs.ownSchemes);
+const ownScheme = (id) => prefs.ownSchemes.find((s) => s.id === id);
 const savePrefs = () => localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
-const ui = { search: '', sel: null, draft: null, remAdd: null, cal: null, push: 'off', pushStep: null, pushError: null, colorFor: null, defaultsFor: null, installEvent: null, authMode: 'signin', forceAuth: false };
+const ui = { search: '', sel: null, draft: null, seriesSnap: null, remAdd: null, cal: null, push: 'off', pushStep: null, pushError: null, colorFor: null, defaultsFor: null, installEvent: null, authMode: 'signin', forceAuth: false };
 
 const VIEWS = { active: 'To do', today: 'Due today', started: 'Started', completed: 'Completed', notes: 'Notes' };
 const STATUS = { todo: 'To do', started: 'Started', completed: 'Completed' };
@@ -45,6 +56,7 @@ const ICON = {
   calendar: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5.5" width="16" height="14.5" rx="1.5"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/></svg>',
   prev: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6l-6 6 6 6"/></svg>',
   next: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6"/></svg>',
+  repeat: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 11.5a7.5 7.5 0 0 1 13-5.1L19.5 8.5M19.5 4v4.5H15M19.5 12.5a7.5 7.5 0 0 1-13 5.1L4.5 15.5M4.5 20v-4.5H9"/></svg>',
   pin: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l-1 6 3 3H7l3-3-1-6zM12 13v7"/></svg>',
 };
 
@@ -53,11 +65,24 @@ const ICON = {
 const DAY = 864e5;
 const startOfDay = (d) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; };
 const dayDiff = (d) => Math.round((startOfDay(d) - startOfDay(new Date())) / DAY);
-const fmtTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const fmtTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const fmtWeekday = new Intl.DateTimeFormat(undefined, { weekday: 'long' });
 const fmtDate = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
 const fmtDateYear = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
-const fmtNow = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+const fmtNow = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+
+// Time boxes: plain text boxes that always use the 24-hour clock (the browser's own time picker
+// follows the system's AM/PM setting). "930", "9.30" and "9:30" all become 09:30.
+const timeInput = (attrs, value, label) =>
+  `<input type="text" class="time" inputmode="numeric" maxlength="5" placeholder="HH:MM" autocomplete="off" spellcheck="false" ${attrs} aria-label="${label}" value="${value || ''}">`;
+function parseTime(v) {
+  v = String(v || '').trim();
+  if (!v) return '';
+  let m = v.match(/^(\d{1,2})[:.h ](\d{1,2})$/) || v.match(/^(\d{1,2})(\d{2})$/);
+  const [h, min] = m ? [Number(m[1]), Number(m[2])] : /^\d{1,2}$/.test(v) ? [Number(v), 0] : [NaN, NaN];
+  if (!(h <= 23 && min <= 59)) return null;
+  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+}
 const pad = (n) => String(n).padStart(2, '0');
 const localDate = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const localTime = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -197,6 +222,128 @@ function defaultsSummary(c) {
   return parts.length ? `New tasks: ${parts.join(', ')}.` : '';
 }
 
+// ---------- repeating tasks ----------
+
+const UNIT_WORDS = { hour: ['hour', 'hours'], day: ['day', 'days'], week: ['week', 'weeks'], month: ['month', 'months'] };
+function repeatLabel(t) {
+  const [one, many] = UNIT_WORDS[t.repeat_unit] || ['', ''];
+  return t.repeat_every === 1 ? `Every ${one}` : `Every ${t.repeat_every} ${many}`;
+}
+// Stores a change to a task shown in the panel (the new-task form keeps it until "Create task").
+const saveRow = (row) => commit('tasks', row);
+
+function repeatField(t) {
+  if (!repeat.isRepeating(t)) {
+    return `
+      <div class="field"><span class="label">Repeat</span>
+        <select data-field="rep-unit" ${t.due_at ? '' : 'disabled'} aria-label="Repeat">
+          <option value="">Does not repeat</option>
+          <option value="hour">Every hour</option><option value="day">Every day</option>
+          <option value="week">Every week</option><option value="month">Every month</option>
+        </select>
+        ${t.due_at ? '' : '<span class="hint">Set a deadline first: the copies repeat from it.</span>'}
+      </div>`;
+  }
+  const n = t.repeat_every;
+  const ends = t.repeat_count ? 'count' : t.repeat_until ? 'until' : 'never';
+  const draft = isDraft(t);
+  const copyNote = draft ? 'Copies are made when you create the task.'
+    : `This is copy ${t.series_index + 1}${t.repeat_count ? ` of ${t.repeat_count}` : ''}. Changes to the repeat settings apply to this and the following copies.`;
+  return `
+    <div class="field"><span class="label">Repeat</span>
+      <div class="rep">
+        <div class="rem-new">
+          <span>Every</span>
+          <input type="number" inputmode="numeric" min="1" max="999" step="1" data-field="rep-every" value="${n}" aria-label="Repeat every">
+          <select data-field="rep-unit" aria-label="Repeat unit">
+            ${Object.entries(UNIT_WORDS).map(([u, [one, many]]) => `<option value="${u}" ${t.repeat_unit === u ? 'selected' : ''}>${n === 1 ? one : many}</option>`).join('')}
+            <option value="">Does not repeat</option>
+          </select>
+        </div>
+        <div class="rem-new">
+          <select data-field="rep-end" aria-label="Ends">
+            <option value="never" ${ends === 'never' ? 'selected' : ''}>Never ends</option>
+            <option value="count" ${ends === 'count' ? 'selected' : ''}>Ends after</option>
+            <option value="until" ${ends === 'until' ? 'selected' : ''}>Ends on</option>
+          </select>
+          ${ends === 'count' ? `<input type="number" inputmode="numeric" min="1" max="999" step="1" data-field="rep-count" value="${t.repeat_count}" aria-label="Number of copies"><span>copies in total</span>` : ''}
+          ${ends === 'until' ? `<button type="button" class="date-btn" data-act="pick-date" data-target="until" aria-expanded="${calOpen(t, 'until')}">${ICON.calendar}<span data-date-label="until">${esc(fmtFullDate.format(new Date(`${t.repeat_until}T12:00`)))}</span></button>` : ''}
+        </div>
+        <div data-cal="until">${calOpen(t, 'until') ? calendarHtml(calSelected(t, 'until')) : ''}</div>
+        <label class="check"><input type="checkbox" data-field="rep-pile" ${t.repeat_pile ? 'checked' : ''}><span>Let missed copies pile up</span></label>
+        <span class="hint">${t.repeat_pile ? 'Every overdue copy stays in the list until you finish or delete it.' : 'Only the most recent overdue copy stays; older missed copies are removed.'}</span>
+        <label class="field"><span class="label">Upcoming copies in the list</span>
+          <select data-field="rep-show">
+            <option value="two" ${t.repeat_show !== 'all' ? 'selected' : ''}>Show the next two</option>
+            <option value="all" ${t.repeat_show === 'all' ? 'selected' : ''}>Show all</option>
+          </select>
+        </label>
+        <span class="hint">${copyNote}</span>
+      </div>
+    </div>`;
+}
+
+// While a copy of a repeating task is open, remember how it looked, so that on closing we can
+// ask whether the changes should also go to the following copies.
+const FIELD_WORDS = { title: 'the title', notes: 'the notes', priority: 'the priority', category_ids: 'the categories', subtasks: 'the steps', reminders: 'the reminders', due: 'the deadline' };
+function seriesSnapshot(t) {
+  return {
+    id: t.id, title: t.title, notes: t.notes, priority: t.priority,
+    category_ids: JSON.stringify(t.category_ids), reminders: JSON.stringify(t.reminders),
+    subtasks: JSON.stringify((t.subtasks || []).map((s) => s.title)), due: `${t.due_at}|${t.due_all_day}`,
+  };
+}
+async function finishSeriesEdit() {
+  const snap = ui.seriesSnap;
+  ui.seriesSnap = null;
+  if (!snap) return;
+  const row = store.get('tasks', snap.id);
+  if (!row || row.deleted || !repeat.followingCopies(row).length) return;
+  const now = seriesSnapshot(row);
+  const changed = repeat.SERIES_FIELDS.filter((f) => now[f] !== snap[f]);
+  if (!changed.length) return;
+  const words = changed.map((f) => FIELD_WORDS[f]);
+  const list = words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}` : words[0];
+  const choice = await ask({
+    title: 'Change the following copies too?',
+    text: `You changed ${list} of “${row.title || 'Untitled task'}”, which repeats.`,
+    choices: [{ value: 'one', label: 'Only this copy' }, { value: 'all', label: 'This and following copies', primary: true }],
+    cancel: 'one',
+  });
+  if (choice === 'all') { repeat.applyToFollowing(row, changed); toast('Changed this and the following copies.'); }
+}
+
+// A small question dialog. Resolves with the chosen value, or `cancel` if it is closed.
+function ask({ title, text, choices, cancel }) {
+  return new Promise((resolve) => {
+    el.ask.innerHTML = `
+      <div class="dialog-head"><h2 id="ask-title">${esc(title)}</h2></div>
+      <div class="dialog-body"><p>${esc(text)}</p>
+        <div class="ask-buttons">${choices.map((c) => `<button type="button" class="btn${c.primary ? ' primary' : ''}" data-ask="${c.value}">${esc(c.label)}</button>`).join('')}</div>
+      </div>`;
+    const done = (value) => {
+      el.ask.removeEventListener('close', onClose);
+      el.ask.onclick = null;
+      if (el.ask.open) el.ask.close();
+      resolve(value);
+      scheduleGuard();
+    };
+    const onClose = () => done(cancel);
+    el.ask.addEventListener('close', onClose);
+    el.ask.onclick = (e) => {
+      const b = e.target.closest('[data-ask]');
+      if (b) done(b.dataset.ask);
+      else if (e.target === el.ask) done(cancel); // click on the backdrop
+    };
+    el.ask.showModal();
+    $('.btn.primary', el.ask)?.focus();
+    scheduleGuard();
+  });
+}
+
+let advanceTimer;
+function scheduleAdvance() { clearTimeout(advanceTimer); advanceTimer = setTimeout(() => repeat.advance(), 400); }
+
 // ---------- calendar (weeks start on Monday) ----------
 
 const fmtFullDate = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
@@ -205,7 +352,7 @@ const fmtDayName = new Intl.DateTimeFormat(undefined, { weekday: 'short' });
 const fmtDayLong = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 const MONDAY_FIRST = Array.from({ length: 7 }, (_, i) => fmtDayName.format(new Date(2026, 10, 16 + i))); // 16 Nov 2026 is a Monday
 
-const calSelected = (t, target) => (target === 'remind' ? ui.remAdd?.date || '' : t.due_at ? localDate(new Date(t.due_at)) : '');
+const calSelected = (t, target) => (target === 'remind' ? ui.remAdd?.date || '' : target === 'until' ? t.repeat_until || '' : t.due_at ? localDate(new Date(t.due_at)) : '');
 const calOpen = (t, target) => ui.cal?.id === t.id && ui.cal.target === target;
 function calendarHtml(selectedDay) {
   const { y, m } = ui.cal;
@@ -262,7 +409,8 @@ const category = (id) => { const c = id && store.get('categories', id); return c
 const matches = (text) => !ui.search || text.toLowerCase().includes(ui.search.toLowerCase());
 
 function visibleTasks() {
-  let rows = store.list('tasks');
+  const hidden = repeat.hiddenIds();
+  let rows = store.list('tasks').filter((t) => !hidden.has(t.id));
   if (prefs.view === 'completed') rows = rows.filter((t) => t.status === 'completed');
   else rows = rows.filter((t) => t.status !== 'completed');
   if (prefs.view === 'today') rows = rows.filter((t) => ['overdue', 'today'].includes(bucket(t)));
@@ -304,7 +452,8 @@ function renderNav() {
   const draft = $('.nav-add input', el.nav);
   const keep = draft ? { value: draft.value, focus: document.activeElement === draft } : null;
 
-  const tasks = store.list('tasks');
+  const hidden = repeat.hiddenIds();
+  const tasks = store.list('tasks').filter((t) => !hidden.has(t.id));
   const open = tasks.filter((t) => t.status !== 'completed');
   const counts = {
     active: open.length,
@@ -396,6 +545,7 @@ function taskRow(t) {
           ${t.due_at ? `<span class="due ${dueClass(t)}">${esc(dueLabel(t))}</span>` : ''}
           ${t.status === 'started' ? '<span class="tag-started">Started</span>' : ''}
           ${t.priority ? `<span class="pri pri-${t.priority}" title="${PRIORITY[t.priority]} priority"><i></i><i></i><i></i><span>${PRIORITY[t.priority]}</span></span>` : ''}
+          ${repeat.isRepeating(t) ? `<span class="rep-tag" title="Repeats">${ICON.repeat}${esc(repeatLabel(t))}</span>` : ''}
           ${catTags(t)}
           ${subs.length ? `<span>${done}/${subs.length} steps</span>` : ''}
         </span>
@@ -483,7 +633,7 @@ function reminderAddArea(t) {
     ${mode === 'exact' ? `
     <div class="rem-new">
       <button type="button" class="date-btn" data-act="pick-date" data-target="remind" aria-expanded="${calOpen(t, 'remind')}">${ICON.calendar}<span data-date-label="remind">${esc(fmtFullDate.format(new Date(`${ui.remAdd.date}T12:00`)))}</span></button>
-      <input type="time" data-field="rem-time" aria-label="Reminder time" value="${esc(ui.remAdd.time || '09:00')}">
+      ${timeInput('data-field="rem-time"', esc(ui.remAdd.time || '09:00'), 'Reminder time')}
       <button type="button" class="btn small primary" data-act="rem-add-exact">Add</button>
       <button type="button" class="link" data-act="rem-cancel">Cancel</button>
     </div>
@@ -570,6 +720,7 @@ function createDraft() {
   ui.draft = null; ui.sel = null;
   const { _auto, ...fields } = d;
   store.create('tasks', { ...fields, created_at: store.nowIso() });
+  scheduleAdvance();
   renderPane(); renderList();
   toast('Task created.');
 }
@@ -621,7 +772,9 @@ function redraw(root, scroller, html) {
 
 function renderPane() {
   const row = selected();
+  if (ui.seriesSnap && ui.seriesSnap.id !== row?.id) finishSeriesEdit(); // left a repeating task: ask about its changes
   if (!row || row.deleted) { ui.sel = null; el.pane.hidden = true; el.pane.innerHTML = ''; delete el.pane.dataset.row; return; }
+  if (ui.sel.kind === 'tasks' && row.series_id && !isDraft(row) && ui.seriesSnap?.id !== row.id) ui.seriesSnap = seriesSnapshot(row);
   el.pane.hidden = false;
   const html = ui.sel.kind === 'tasks' ? taskPane(row) : notePane(row);
   if (el.pane.dataset.row === row.id) redraw(el.pane, '.pane-body', html);   // same item: keep place
@@ -661,11 +814,13 @@ function taskPane(t) {
         <div class="row">
           <button type="button" class="date-btn" data-act="pick-date" data-target="due" aria-expanded="${calOpen(t, 'due')}">${ICON.calendar}<span data-date-label="due">${d ? esc(fmtFullDate.format(d)) : 'Choose a date'}</span></button>
           <input type="hidden" data-field="due-date" value="${d ? localDate(d) : ''}">
-          <input type="time" data-field="due-time" aria-label="Deadline time (optional)" value="${d && !t.due_all_day ? localTime(d) : ''}">
+          ${timeInput('data-field="due-time"', d && !t.due_all_day ? localTime(d) : '', 'Deadline time (optional)')}
           <button class="link" data-act="clear-due">Clear</button>
         </div>
         <div data-cal="due">${calOpen(t, 'due') ? calendarHtml(calSelected(t, 'due')) : ''}</div>
       </div>
+
+      ${repeatField(t)}
 
       <div class="field"><span class="label">Reminders</span>
         <ul class="rems" data-rems></ul>
@@ -745,6 +900,9 @@ function grow(ta) { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight 
 let toastTimer;
 function toast(message, action) {
   clearTimeout(toastTimer);
+  // While a dialog is open the rest of the page can't be clicked, so the message goes inside it.
+  const host = el.ask?.open ? el.ask : el.settings.open ? el.settings : document.body;
+  if (el.toast.parentElement !== host) host.append(el.toast);
   el.toast.innerHTML = `<span>${esc(message)}</span>${action ? `<button class="link">${esc(action.label)}</button>` : ''}`;
   el.toast.hidden = false;
   if (action) $('button', el.toast).onclick = () => { action.run(); el.toast.hidden = true; };
@@ -753,14 +911,63 @@ function toast(message, action) {
 
 // ---------- settings ----------
 
+const deviceMode = () => (prefs.theme === 'dark' || (prefs.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light');
+// The mode whose colours Settings is editing; the app shows that mode while Settings is open.
+const editMode = () => ui.schemeMode || deviceMode();
+
 function applyTheme() {
-  const dark = prefs.theme === 'dark' || (prefs.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  $('meta[name="theme-color"]').content = dark ? '#0E1A21' : '#0B6B78';
+  const mode = el.settings.open && ui.schemeMode ? ui.schemeMode : deviceMode();
+  const c = schemeOf(mode);
+  const root = document.documentElement;
+  root.dataset.theme = mode;
+  for (const [name, value] of Object.entries(theme.cssVars(c))) root.style.setProperty(name, value);
+  $('meta[name="theme-color"]').content = mode === 'dark' ? c.bg : c.accent;
+}
+
+function colorsSection() {
+  const mode = editMode();
+  const choice = prefs.colors[mode];
+  const c = schemeOf(mode);
+  const warn = theme.warnings(c);
+  const mine = ownScheme(choice.preset);
+  const card = (id, name, v) => `
+    <button class="preset" data-act="scheme-preset" data-value="${id}" aria-pressed="${choice.preset === id}">
+      <span class="preset-swatch" style="background:${v.bg}"><i style="background:${v.menu}"></i><i style="background:${v.surface}"></i><i style="background:${v.accent}"></i></span>
+      <span>${esc(name)}</span></button>`;
+  return `
+    <div class="field"><span class="label" id="lbl-scheme-mode">Colours for</span>
+      <div class="seg small" role="group" aria-labelledby="lbl-scheme-mode">
+        ${[['light', 'Light mode'], ['dark', 'Dark mode']].map(([v, l]) => `<button data-act="scheme-mode" data-value="${v}" aria-pressed="${mode === v}">${l}</button>`).join('')}
+      </div>
+      ${mode !== deviceMode() ? `<span class="hint">Showing ${mode} mode while you change its colours.</span>` : ''}
+    </div>
+    <div class="presets" role="group" aria-label="Colour schemes">
+      ${Object.entries(theme.PRESETS).map(([id, p]) => card(id, p.name, p[mode])).join('')}
+      ${prefs.ownSchemes.map((o) => card(o.id, o.name, o[mode])).join('')}
+      <button class="preset new" data-act="own-new" title="A new scheme of your own, starting from the colours you see now">
+        <span class="preset-swatch">${ICON.plus}</span><span>New scheme</span></button>
+    </div>
+    ${mine ? `
+    <div class="own-tools">
+      <label class="field grow"><span class="label">Name of your scheme</span>
+        <input type="text" data-own-name value="${esc(mine.name)}" maxlength="40" autocomplete="off"></label>
+      <button type="button" class="btn small" data-act="own-delete">Delete scheme</button>
+    </div>
+    <p class="hint">Colours you change below are saved in “${esc(mine.name)}” for ${mode} mode. Switch to ${mode === 'light' ? 'dark' : 'light'} mode above to set its other half.</p>` : ''}
+    <ul class="scheme-colors">
+      ${theme.COLOR_KEYS.map(([key, label]) => `
+        <li>
+          <label class="color-row"><input type="color" data-scheme-color="${key}" value="${c[key].toLowerCase()}"><span>${label}</span></label>
+          ${!mine && choice.custom[key] ? `<button type="button" class="link" data-act="scheme-reset" data-value="${key}">Reset</button>` : ''}
+        </li>`).join('')}
+    </ul>
+    ${warn.length ? `<p class="error-text">Hard to read: ${esc(warn.join(', '))}.</p>` : ''}
+    ${!mine && Object.keys(choice.custom).length ? `<div class="row"><button type="button" class="btn small" data-act="scheme-reset-all">Undo all my colour changes</button></div>` : ''}`;
 }
 
 async function openSettings() {
   ui.push = await sync.pushState().catch(() => 'off');
+  ui.schemeMode = null;
   renderSettings();
   if (!el.settings.open) el.settings.showModal();
   scheduleGuard();
@@ -816,9 +1023,11 @@ function renderSettings() {
           </li>`).join('')}</ul>` : '<p class="hint">No categories yet. Add one from the menu.</p>'}
       </section>
       <section><h3>Appearance</h3>
-        <div class="seg small" role="group" aria-label="Theme">
+        <div class="seg small" role="group" aria-label="Light or dark">
           ${[['system', 'Match device'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<button data-act="theme" data-value="${v}" aria-pressed="${prefs.theme === v}">${l}</button>`).join('')}
         </div>
+        ${colorsSection()}
+        <p class="hint">Colours are saved on this device only.</p>
       </section>
       <section><h3>Backup</h3>
         <p class="hint">Save everything to a file, or load a file you saved earlier.</p>
@@ -855,7 +1064,7 @@ function defaultsPanel(c) {
       </label>` : ''}
       ${kind ? `
       <div class="field"><span class="label">Time (optional)</span>
-        <div class="row"><input type="time" data-cat-def="time" aria-label="Deadline time" value="${esc(c.def_due_time || '')}">${c.def_due_time ? '<button class="link" data-act="cat-def-no-time">No time</button>' : ''}</div>
+        <div class="row">${timeInput('data-cat-def="time"', esc(c.def_due_time || ''), 'Deadline time')}${c.def_due_time ? '<button class="link" data-act="cat-def-no-time">No time</button>' : ''}</div>
       </div>` : ''}
       <div class="field"><span class="label">Reminders (before the deadline; choose any number)</span>
         <div class="chips">
@@ -994,7 +1203,8 @@ const ACTIONS = {
     const t = selected(); touched(t, 'deadline'); setDue(t, '', '');
     $('[data-field="due-date"]', el.pane).value = ''; $('[data-field="due-time"]', el.pane).value = '';
     ui.cal = null;
-    commit('tasks', t); paneState(t); renderCalendar();
+    draftSeriesFollowsDue(t);
+    commit('tasks', t); paneState(t); renderPane();
   },
   'toggle-cat': (b) => {
     const row = selected();
@@ -1027,7 +1237,7 @@ const ACTIONS = {
   },
   'rem-add-exact': () => {
     const t = selected();
-    const time = $('[data-field="rem-time"]', el.pane).value || '09:00';
+    const time = parseTime($('[data-field="rem-time"]', el.pane).value) || '09:00';
     const at = new Date(`${ui.remAdd.date}T${time}`);
     if (at < new Date()) { toast('That time has already passed. Choose a later one.'); return; }
     if (!addReminder(t, { at: at.toISOString() })) { toast('That reminder is already there.'); return; }
@@ -1051,6 +1261,13 @@ const ACTIONS = {
   },
   'cal-day': (b) => {
     const t = selected();
+    if (b.closest('[data-cal]')?.dataset.cal === 'until') {
+      ui.cal = null;
+      repeat.setRule(t, { repeat_until: b.dataset.value, repeat_count: null }, saveRow);
+      renderPane();
+      $('[data-act="pick-date"][data-target="until"]', el.pane)?.focus();
+      return;
+    }
     if (b.closest('[data-cal]')?.dataset.cal === 'remind') {
       ui.remAdd.date = b.dataset.value;
       ui.cal = null; renderCalendar();
@@ -1061,7 +1278,8 @@ const ACTIONS = {
     touched(t, 'deadline');
     setDue(t, b.dataset.value, $('[data-field="due-time"]', el.pane).value);
     ui.cal = null;
-    commit('tasks', t); paneState(t); renderCalendar();
+    draftSeriesFollowsDue(t);
+    commit('tasks', t); paneState(t); renderPane();
     $('[data-act="pick-date"][data-target="due"]', el.pane)?.focus();
   },
   'remove-sub': (b) => {
@@ -1070,15 +1288,70 @@ const ACTIONS = {
     commit('tasks', t); renderSubs(t);
   },
   pin: () => { const n = selected(); n.pinned = !n.pinned; store.save('notes', n); renderPane(); },
-  delete: () => {
+  delete: async () => {
     const { kind, id } = ui.sel;
+    const row = selected();
+    if (kind === 'tasks' && row.series_id && repeat.followingCopies(row).length) {
+      flushSave();
+      const choice = await ask({
+        title: 'Delete a repeating task',
+        text: `“${row.title || 'Untitled task'}” repeats. What do you want to delete?`,
+        choices: [{ value: 'one', label: 'Only this copy' }, { value: 'all', label: 'This and following copies' }, { value: '', label: 'Cancel' }],
+        cancel: '',
+      });
+      if (!choice) return;
+      if (choice === 'all') {
+        ui.seriesSnap = null;
+        const undo = repeat.deleteFollowing(row);
+        ui.sel = null; renderPane(); renderList();
+        toast('Deleted this and the following copies.', { label: 'Undo', run: undo });
+        return;
+      }
+    }
+    ui.seriesSnap = null;
     pendingSave = null;
     store.remove(kind, id);
     ui.sel = null; renderPane(); renderList();
     toast(kind === 'tasks' ? 'Task deleted.' : 'Note deleted.', { label: 'Undo', run: () => store.restore(kind, id) });
   },
 
-  theme: (b) => { prefs.theme = b.dataset.value; savePrefs(); applyTheme(); renderSettings(); },
+  theme: (b) => { prefs.theme = b.dataset.value; ui.schemeMode = null; savePrefs(); applyTheme(); renderSettings(); },
+  'scheme-mode': (b) => { ui.schemeMode = b.dataset.value; applyTheme(); renderSettings(); },
+  'scheme-preset': (b) => {
+    prefs.colors[editMode()] = { preset: b.dataset.value, custom: {} };
+    savePrefs(); applyTheme(); renderSettings();
+  },
+  'scheme-reset': (b) => {
+    delete prefs.colors[editMode()].custom[b.dataset.value];
+    savePrefs(); applyTheme(); renderSettings();
+  },
+  'own-new': () => {
+    // Starts from what is on screen now, for both light and dark mode.
+    const names = new Set(prefs.ownSchemes.map((o) => o.name));
+    let n = prefs.ownSchemes.length + 1;
+    while (names.has(`My scheme ${n}`)) n++;
+    const mine = { id: `own:${store.uid()}`, name: `My scheme ${n}`, light: schemeOf('light'), dark: schemeOf('dark') };
+    prefs.ownSchemes.push(mine);
+    prefs.colors.light = { preset: mine.id, custom: {} };
+    prefs.colors.dark = { preset: mine.id, custom: {} };
+    savePrefs(); applyTheme(); renderSettings();
+    const input = $('[data-own-name]', el.settings);
+    input?.focus(); input?.select();
+  },
+  'own-delete': () => {
+    const mode = editMode();
+    const mine = ownScheme(prefs.colors[mode].preset);
+    if (!mine) return;
+    const before = { list: prefs.ownSchemes.map((o) => ({ ...o })), colors: JSON.parse(JSON.stringify(prefs.colors)) };
+    prefs.ownSchemes = prefs.ownSchemes.filter((o) => o !== mine);
+    for (const m of ['light', 'dark']) if (prefs.colors[m].preset === mine.id) prefs.colors[m] = { preset: 'tidemark', custom: {} };
+    savePrefs(); applyTheme(); renderSettings();
+    toast(`Deleted “${mine.name}”.`, { label: 'Undo', run: () => { prefs.ownSchemes = before.list; prefs.colors = before.colors; savePrefs(); applyTheme(); if (el.settings.open) renderSettings(); } });
+  },
+  'scheme-reset-all': () => {
+    prefs.colors[editMode()].custom = {};
+    savePrefs(); applyTheme(); renderSettings();
+  },
   'sync-now': async () => { await sync.sync(); renderSettings(); },
   'sign-out': async () => {
     const n = store.pendingCount();
@@ -1228,6 +1501,22 @@ function onField(e) {
     if (e.type === 'change') { c.color = target.value.toUpperCase(); store.save('categories', c); }
     return;
   }
+  if (target.matches('[data-own-name]')) {
+    const mine = ownScheme(prefs.colors[editMode()].preset);
+    if (mine) { mine.name = target.value.trim() || 'My scheme'; savePrefs(); }
+    if (e.type === 'change') renderSettings();
+    return;
+  }
+  if (target.matches('[data-scheme-color]')) {
+    // Shown straight away while the colour picker is open; saved when it closes.
+    const mode = editMode();
+    const mine = ownScheme(prefs.colors[mode].preset);
+    if (mine) mine[mode][target.dataset.schemeColor] = target.value.toUpperCase();
+    else prefs.colors[mode].custom[target.dataset.schemeColor] = target.value.toUpperCase();
+    applyTheme();
+    if (e.type === 'change') { savePrefs(); renderSettings(); }
+    return;
+  }
   if (target.matches('[data-cat-def]')) {
     const c = store.get('categories', target.closest('[data-cat-id]').dataset.catId);
     const v = target.value;
@@ -1301,11 +1590,59 @@ function onField(e) {
       if (e.type !== 'change') return;
       touched(row, 'deadline');
       setDue(row, $('[data-field="due-date"]', el.pane).value, $('[data-field="due-time"]', el.pane).value);
+      draftSeriesFollowsDue(row);
       commit(kind, row); paneState(row); break;
+
+    // repeat settings
+    case 'rep-unit':
+      if (!target.value) repeat.stopRule(row, saveRow);
+      else if (!repeat.isRepeating(row)) repeat.setRule(row, { repeat_unit: target.value, repeat_every: 1, repeat_pile: true, repeat_show: 'two' }, saveRow);
+      else repeat.setRule(row, { repeat_unit: target.value }, saveRow);
+      renderPane(); break;
+    case 'rep-every': {
+      if (e.type !== 'change') return;
+      const n = Math.round(Number(target.value));
+      repeat.setRule(row, { repeat_every: Number.isFinite(n) ? Math.min(999, Math.max(1, n)) : row.repeat_every }, saveRow);
+      renderPane(); break;
+    }
+    case 'rep-end': {
+      const v = target.value;
+      if (v === 'never') repeat.setRule(row, { repeat_count: null, repeat_until: null }, saveRow);
+      if (v === 'count') repeat.setRule(row, { repeat_count: Math.max(10, row.series_index + 1), repeat_until: null }, saveRow);
+      if (v === 'until') {
+        const d = new Date(row.due_at); d.setMonth(d.getMonth() + 1);
+        repeat.setRule(row, { repeat_until: localDate(d), repeat_count: null }, saveRow);
+      }
+      renderPane(); break;
+    }
+    case 'rep-count': {
+      if (e.type !== 'change') return;
+      const n = Math.round(Number(target.value));
+      repeat.setRule(row, { repeat_count: Number.isFinite(n) ? Math.min(999, Math.max(row.series_index + 1, n)) : row.repeat_count }, saveRow);
+      renderPane(); break;
+    }
+    case 'rep-pile': repeat.setRule(row, { repeat_pile: target.checked }, saveRow); renderPane(); break;
+    case 'rep-show': repeat.setRule(row, { repeat_show: target.value }, saveRow); renderList(); break;
   }
 }
+
+// In the new-task form the series simply starts at the deadline; without one it can't repeat.
+function draftSeriesFollowsDue(t) {
+  if (!isDraft(t) || !repeat.isRepeating(t)) return;
+  if (!t.due_at) repeat.stopRule(t, saveRow);
+  else { t.series_start = t.due_at; t.series_base = 0; }
+}
 document.addEventListener('input', onField);
-document.addEventListener('change', (e) => { if (/^(date|time|color|number)$/.test(e.target.type)) onField(e); });
+// Tidy a typed time when the box is left; an unreadable one goes back to what it was.
+document.addEventListener('change', (e) => {
+  const input = e.target;
+  if (!input.matches?.('input.time')) return;
+  const v = parseTime(input.value);
+  if (v === null) { toast('Enter the time as hours and minutes, for example 14:30.'); input.value = input.defaultValue; }
+  else input.value = v;
+  input.defaultValue = input.value;
+}, true);
+document.addEventListener('change', (e) => { if (/^(date|time|color|number)$/.test(e.target.type) || e.target.matches?.('input.time, [data-own-name]')) onField(e); });
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !el.settings.open) {
@@ -1329,7 +1666,7 @@ async function importFile(file) {
 }
 
 $('#auth-form').addEventListener('submit', submitAuth);
-el.settings.addEventListener('close', () => { flushSave(); ui.colorFor = null; ui.defaultsFor = null; ui.pushError = null; scheduleGuard(); });
+el.settings.addEventListener('close', () => { flushSave(); ui.colorFor = null; ui.defaultsFor = null; ui.pushError = null; ui.schemeMode = null; applyTheme(); scheduleGuard(); });
 // Escape, or the phone's back gesture, first closes an open colour or defaults panel inside Settings.
 el.settings.addEventListener('cancel', (e) => {
   if (ui.defaultsFor || ui.colorFor) { e.preventDefault(); ui.defaultsFor = null; ui.colorFor = null; renderSettings(); }
@@ -1350,6 +1687,7 @@ function rememberView(view, categoryId) {
   if (viewTrail.length > 30) viewTrail.shift();
 }
 function topLayer() {
+  if (el.ask.open) return 'ask';
   if (ui.cal) return 'calendar';
   if (el.settings.open) return ui.defaultsFor || ui.colorFor ? 'settings-panel' : 'settings';
   if (el.nav.classList.contains('open')) return 'menu';
@@ -1360,6 +1698,7 @@ function topLayer() {
 }
 function closeLayer(layer) {
   switch (layer) {
+    case 'ask': el.ask.close(); break;
     case 'calendar': closeCalendar(); break;
     case 'settings-panel': ui.defaultsFor = null; ui.colorFor = null; renderSettings(); break;
     case 'settings': el.settings.close(); break;
@@ -1395,6 +1734,7 @@ for (const type of ['click', 'keydown', 'input', 'submit']) document.addEventLis
 
 // Data changed (here or on another device): redraw what could be affected.
 store.bus.addEventListener('change', (e) => {
+  if (e.detail?.kind !== 'categories') scheduleAdvance();
   const d = e.detail || {};
   renderNav();
   renderList();
@@ -1414,7 +1754,7 @@ window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); ui.i
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 window.addEventListener('pagehide', flushSave);
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); else renderList(); });
-setInterval(() => { if (!document.hidden) { renderList(); renderNav(); } }, 60_000); // keeps "Now" and due labels current
+setInterval(() => { repeat.advance(); if (!document.hidden) { renderList(); renderNav(); } }, 60_000); // keeps "Now" and due labels current
 
 // Links from notifications and app shortcuts.
 function handleHash() {
@@ -1453,6 +1793,7 @@ async function start() {
   }
 
   await sync.init();
+  repeat.advance();
   showScreen();
   renderAll();
   handleHash();

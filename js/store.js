@@ -18,6 +18,11 @@ export const DEFAULTS = {
     reminders: [],      // [{ id, minutes }] before the deadline, or [{ id, at }] at a fixed moment
     remind_times: [],   // when those reminders fire, worked out on save; the server reads this
     category_ids: [], subtasks: [], started_at: null, completed_at: null,
+    // Repeating tasks: every copy is its own task. Copy number j of a series has a fixed id made
+    // from the first copy's id and j, so two devices (or the server) making the same copy never duplicate it.
+    series_id: null, series_index: 0, series_start: null, series_base: 0,
+    repeat_every: null, repeat_unit: null, repeat_count: null, repeat_until: null,
+    repeat_pile: true, repeat_show: 'two', repeat_tz: null,
     // Older single-value fields, still filled in so older copies of the app keep working.
     category_id: null, remind_offset: null, remind_at: null,
   }),
@@ -55,6 +60,7 @@ function upgrade(kind, r) {
   if (kind === 'categories' && !Array.isArray(r.def_reminders)) {
     r.def_reminders = r.def_remind_offset != null ? [r.def_remind_offset] : [];
   }
+  for (const [k, v] of Object.entries(DEFAULTS[kind]())) if (!(k in r)) r[k] = v; // other fields added in later versions
   return r;
 }
 
